@@ -1,42 +1,48 @@
 /**
- * NFD-Topic：基于 LloydAsp/nfd 改写的双向 Telegram 私聊机器人
- * - 话题模式：每个用户在管理群中有独立 Topic，直接在 Topic 里发消息即回复
- * - 人机验证：首次私聊需答对算术题（按钮），防广告机器人
- * - D1 存储：无 KV 每日写入限制；首次请求自动建表
- * - 管理命令（在用户 Topic 内发送）：/block /unblock /info /reset
- * - 支持文本/图片/文件/贴纸/语音等全部消息类型（copyMessage）
- * - 话题被删除后自动重建
+ * NFD-Private：双向 Telegram 私聊机器人（Cloudflare Workers + D1）
+ * 基于 LloydAsp/nfd 改写，不需要群组、不需要话题
+ *
+ * 工作方式：
+ * - 访客私聊 bot → 消息转发给你（管理员）
+ * - 你"回复（Reply）"那条消息 → bot 把内容发回给访客
+ * - 访客首次私聊需通过人机验证（点按钮答算术题）
+ * - 支持文字、图片、文件、贴纸、语音等全部消息类型
+ *
+ * 管理命令（回复访客消息时发送）：
+ *   /block    屏蔽该用户
+ *   /unblock  解除屏蔽
+ *   /info     查看用户信息
+ *   /reset    重置该用户验证状态
  *
  * 环境变量：
- *   BOT_TOKEN   (Secret)  @BotFather 获取
- *   BOT_SECRET  (Secret)  A-Z a-z 0-9 _ -，16位以上
- *   ADMIN_UID   (Text)    你的数字 UID
- *   GROUP_ID    (Text)    开启话题的超级群 ID（-100 开头）
- *   WELCOME_MSG (Text,可选) /start 欢迎语
- *   FRAUD_DB_URL(Text,可选) 骗子 UID 列表（每行一个）
+ *   BOT_TOKEN    (Secret) @BotFather 获取
+ *   BOT_SECRET   (Secret) A-Z a-z 0-9 _ -，16 位以上
+ *   ADMIN_UID    (Text)   你的数字 UID
+ *   WELCOME_MSG  (Text，可选) /start 欢迎语
+ *   FRAUD_DB_URL (Text，可选) 骗子 UID 列表，每行一个
  * D1 绑定：变量名 DB
  */
 
 const WEBHOOK = '/endpoint'
-const VERIFY_TTL = 5 * 60 * 1000 // 验证题有效期
+const VERIFY_TTL = 5 * 60 * 1000 // 验证题有效期 5 分钟
+const CARD_INTERVAL = 30 * 60 * 1000 // 同一用户资料卡最短间隔 30 分钟
 let schemaReady = false
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url)
     if (url.pathname === WEBHOOK) return handleWebhook(request, env, ctx)
-    // 管理路由需带 ?secret=BOT_SECRET，防止他人乱调用
+    // 管理路由需带 ?secret=BOT_SECRET
     if (url.searchParams.get('secret') !== env.BOT_SECRET) {
       return new Response('Hello', { status: 200 })
     }
     if (url.pathname === '/registerWebhook') {
-      const r = await tg(env, 'setWebhook', {
+      return json(await tg(env, 'setWebhook', {
         url: `${url.protocol}//${url.hostname}${WEBHOOK}`,
         secret_token: env.BOT_SECRET,
         allowed_updates: ['message', 'callback_query'],
         drop_pending_updates: true,
-      })
-      return json(r)
+      }))
     }
     if (url.pathname === '/unRegisterWebhook') return json(await tg(env, 'deleteWebhook', {}))
     if (url.pathname === '/webhookInfo') return json(await tg(env, 'getWebhookInfo', {}))
@@ -44,7 +50,7 @@ export default {
   },
 }
 
-/* ---------------- Telegram & 工具 ---------------- */
+/* ---------------- Telegram 与工具 ---------------- */
 
 async function tg(env, method, body) {
   const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
@@ -66,23 +72,28 @@ async function ensureSchema(env) {
   await env.DB.batch([
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS users (
       user_id   TEXT PRIMARY KEY,
-      thread_id INTEGER,
       name      TEXT,
       username  TEXT,
       verified  INTEGER DEFAULT 0,
       blocked   INTEGER DEFAULT 0,
       answer    INTEGER,
       answer_at INTEGER,
+      last_card INTEGER DEFAULT 0,
       created   INTEGER
     )`),
-    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_thread ON users(thread_id)`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS msg_map (
+      admin_msg_id INTEGER PRIMARY KEY,
+      user_id      TEXT,
+      created      INTEGER
+    )`),
   ])
   schemaReady = true
 }
 
-async function getUser(env, uid) {
-  return env.DB.prepare('SELECT * FROM users WHERE user_id=?').bind(String(uid)).first()
-}
+const getUser = (env, uid) => env.DB.prepare('SELECT * FROM users WHERE user_id=?').bind(String(uid)).first()
+const mapMsg = (env, mid, uid) =>
+  env.DB.prepare('INSERT OR REPLACE INTO msg_map (admin_msg_id,user_id,created) VALUES (?,?,?)')
+    .bind(mid, String(uid), Date.now()).run()
 
 /* ---------------- Webhook 入口 ---------------- */
 
@@ -91,40 +102,77 @@ async function handleWebhook(request, env, ctx) {
     return new Response('Unauthorized', { status: 403 })
   }
   const update = await request.json()
-  ctx.waitUntil(
-    (async () => {
-      try {
-        await ensureSchema(env)
-        if (update.callback_query) await onCallback(update.callback_query, env)
-        else if (update.message) await onMessage(update.message, env)
-      } catch (e) {
-        console.log('error', e.stack || e)
-      }
-    })()
-  )
+  ctx.waitUntil((async () => {
+    try {
+      await ensureSchema(env)
+      if (update.callback_query) await onCallback(update.callback_query, env)
+      else if (update.message?.chat?.type === 'private') await onMessage(update.message, env)
+      // 群组消息一律忽略
+    } catch (e) {
+      console.log('error', e.stack || e)
+    }
+  })())
   return new Response('Ok')
 }
 
 async function onMessage(msg, env) {
-  const chatId = String(msg.chat.id)
-  if (chatId === String(env.GROUP_ID)) return onGroupMessage(msg, env)
-  if (msg.chat.type === 'private') return onPrivateMessage(msg, env)
+  if (String(msg.chat.id) === String(env.ADMIN_UID)) return onAdminMessage(msg, env)
+  return onGuestMessage(msg, env)
 }
 
-/* ---------------- 访客私聊 ---------------- */
+/* ---------------- 管理员 ---------------- */
 
-async function onPrivateMessage(msg, env) {
-  const uid = String(msg.from.id)
-  if (uid === String(env.ADMIN_UID) && msg.text === '/start') {
-    return send(env, uid, '✅ Bot 运行中。请到管理群对应话题中回复用户。')
+async function onAdminMessage(msg, env) {
+  const admin = env.ADMIN_UID
+  const reply = msg.reply_to_message
+  if (!reply) {
+    return send(env, admin,
+      'ℹ️ 用法：<b>回复</b>转发来的消息即可回复该用户。\n' +
+      '命令（同样以回复方式发送）：/block /unblock /info /reset', { parse_mode: 'HTML' })
   }
 
-  let user = await getUser(env, uid)
+  const row = await env.DB.prepare('SELECT user_id FROM msg_map WHERE admin_msg_id=?').bind(reply.message_id).first()
+  if (!row) return send(env, admin, '⚠️ 找不到这条消息对应的用户（可能是部署前的旧消息）')
+  const uid = row.user_id
+  const cmd = (msg.text || '').split(/[\s@]/)[0]
+
+  switch (cmd) {
+    case '/block':
+      await env.DB.prepare('UPDATE users SET blocked=1 WHERE user_id=?').bind(uid).run()
+      return send(env, admin, `🚫 已屏蔽 ${uid}`)
+    case '/unblock':
+      await env.DB.prepare('UPDATE users SET blocked=0 WHERE user_id=?').bind(uid).run()
+      return send(env, admin, `✅ 已解除屏蔽 ${uid}`)
+    case '/reset':
+      await env.DB.prepare('UPDATE users SET verified=0 WHERE user_id=?').bind(uid).run()
+      return send(env, admin, `🔄 已重置 ${uid} 的验证状态`)
+    case '/info': {
+      const u = await getUser(env, uid)
+      if (!u) return send(env, admin, '找不到该用户')
+      return send(env, admin,
+        `UID：<code>${u.user_id}</code>\n名称： <a href="tg://user?id=${u.user_id}">${esc(u.name)}</a>\n` +
+        `用户名：${u.username ? '@' + esc(u.username) : '无'}\n已验证：${u.verified ? '是' : '否'}\n` +
+        `已屏蔽：${u.blocked ? '是' : '否'}`, { parse_mode: 'HTML' })
+    }
+  }
+
+  const r = await tg(env, 'copyMessage', { chat_id: uid, from_chat_id: admin, message_id: msg.message_id })
+  if (!r.ok) return send(env, admin, `❌ 发送失败：${r.description}`)
+}
+
+/* ---------------- 访客 ---------------- */
+
+async function onGuestMessage(msg, env) {
+  const uid = String(msg.from.id)
   const name = [msg.from.first_name, msg.from.last_name].filter(Boolean).join(' ')
+  let user = await getUser(env, uid)
   if (!user) {
     await env.DB.prepare('INSERT INTO users (user_id,name,username,created) VALUES (?,?,?,?)')
       .bind(uid, name, msg.from.username || '', Date.now()).run()
     user = await getUser(env, uid)
+  } else {
+    await env.DB.prepare('UPDATE users SET name=?, username=? WHERE user_id=?')
+      .bind(name, msg.from.username || '', uid).run()
   }
   if (user.blocked) return // 静默丢弃
 
@@ -132,10 +180,21 @@ async function onPrivateMessage(msg, env) {
     await send(env, uid, env.WELCOME_MSG || '你好！直接发送消息即可联系我，我会尽快回复。')
     if (user.verified) return
   }
-
   if (!user.verified) return sendChallenge(env, uid)
 
-  await forwardToTopic(env, user, msg, name)
+  // 资料卡：首次或间隔 30 分钟以上才发，避免刷屏；用户隐藏转发来源时也能回复资料卡
+  if (Date.now() - (user.last_card || 0) > CARD_INTERVAL) {
+  await env.DB.prepare('UPDATE users SET last_card=? WHERE user_id=?').bind(Date.now(), uid).run()
+  const header = await send(env, env.ADMIN_UID,
+    `👤 <a href="tg://user?id=${uid}">${esc(name)}</a> ${msg.from.username ? '@' + esc(msg.from.username) : ''} · <code>${uid}</code>` +
+    ((await isFraud(env, uid)) ? '\n🚨 <b>该 UID 在骗子名单中！</b>' : ''),
+    { parse_mode: 'HTML', disable_notification: true })
+  if (header.ok) await mapMsg(env, header.result.message_id, uid)
+  }
+
+  const r = await tg(env, 'forwardMessage', { chat_id: env.ADMIN_UID, from_chat_id: uid, message_id: msg.message_id })
+  if (r.ok) await mapMsg(env, r.result.message_id, uid)
+  else await send(env, uid, '⚠️ 消息发送失败，请稍后再试。')
 }
 
 async function sendChallenge(env, uid) {
@@ -144,97 +203,26 @@ async function sendChallenge(env, uid) {
   const ans = a + b
   const opts = new Set([ans])
   while (opts.size < 4) opts.add(2 + Math.floor(Math.random() * 17))
-  const buttons = [...opts].sort(() => Math.random() - 0.5)
-    .map((n) => ({ text: String(n), callback_data: `v:${n}` }))
-  await env.DB.prepare('UPDATE users SET answer=?, answer_at=? WHERE user_id=?')
-    .bind(ans, Date.now(), uid).run()
+  const buttons = [...opts].sort(() => Math.random() - 0.5).map((n) => ({ text: String(n), callback_data: `v:${n}` }))
+  await env.DB.prepare('UPDATE users SET answer=?, answer_at=? WHERE user_id=?').bind(ans, Date.now(), uid).run()
   return send(env, uid, `🤖 人机验证：${a} + ${b} = ?\n请在 5 分钟内点击正确答案，通过后再发送消息。`, {
     reply_markup: { inline_keyboard: [buttons] },
   })
 }
 
 async function onCallback(cq, env) {
-  const uid = String(cq.from.id)
   if (!cq.data?.startsWith('v:')) return
+  const uid = String(cq.from.id)
   const user = await getUser(env, uid)
-  const pick = Number(cq.data.slice(2))
-  const ok = user && !user.verified && user.answer === pick && Date.now() - user.answer_at < VERIFY_TTL
+  const ok = user && !user.verified && user.answer === Number(cq.data.slice(2)) && Date.now() - user.answer_at < VERIFY_TTL
 
   await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: ok ? '验证通过' : '答案错误或已过期' })
   await tg(env, 'deleteMessage', { chat_id: uid, message_id: cq.message.message_id })
   if (ok) {
     await env.DB.prepare('UPDATE users SET verified=1, answer=NULL WHERE user_id=?').bind(uid).run()
-    return send(env, uid, '✅ 验证通过，现在可以发送消息了。')
+    return send(env, uid, '✅ 验证通过，请重新发送你的消息。')
   }
   if (user && !user.verified) return sendChallenge(env, uid)
-}
-
-async function forwardToTopic(env, user, msg, name) {
-  let threadId = user.thread_id || (await createTopic(env, user, name))
-  let r = await tg(env, 'copyMessage', {
-    chat_id: env.GROUP_ID, message_thread_id: threadId,
-    from_chat_id: msg.chat.id, message_id: msg.message_id,
-  })
-  // 话题被删除/关闭 → 重建后重发
-  if (!r.ok && /thread|topic/i.test(r.description || '')) {
-    threadId = await createTopic(env, user, name)
-    r = await tg(env, 'copyMessage', {
-      chat_id: env.GROUP_ID, message_thread_id: threadId,
-      from_chat_id: msg.chat.id, message_id: msg.message_id,
-    })
-  }
-  if (!r.ok) await send(env, msg.chat.id, '⚠️ 消息发送失败，请稍后再试。')
-}
-
-async function createTopic(env, user, name) {
-  const title = `${name || 'User'} | ${user.user_id}`.slice(0, 128)
-  const r = await tg(env, 'createForumTopic', { chat_id: env.GROUP_ID, name: title })
-  if (!r.ok) throw new Error('createForumTopic failed: ' + r.description)
-  const threadId = r.result.message_thread_id
-  await env.DB.prepare('UPDATE users SET thread_id=? WHERE user_id=?').bind(threadId, user.user_id).run()
-
-  const fraud = await isFraud(env, user.user_id)
-  const uname = user.username ? `@${esc(user.username)}` : '无'
-  await send(env, env.GROUP_ID,
-    `👤 <b>新会话</b>\n名称：<a href="tg://user?id=${user.user_id}">${esc(name)}</a>\n用户名：${uname}\nUID：<code>${user.user_id}</code>` +
-    (fraud ? '\n\n🚨 <b>该 UID 在骗子名单中！</b>' : '') +
-    '\n\n在本话题直接发消息即可回复。命令：/block /unblock /info /reset',
-    { parse_mode: 'HTML', message_thread_id: threadId })
-  return threadId
-}
-
-/* ---------------- 管理群（话题内回复） ---------------- */
-
-async function onGroupMessage(msg, env) {
-  if (msg.from?.is_bot) return
-  const threadId = msg.message_thread_id
-  if (!threadId || !msg.is_topic_message) return // General 话题不处理
-  if (msg.forum_topic_created || msg.forum_topic_edited || msg.forum_topic_closed || msg.forum_topic_reopened) return
-
-  const user = await env.DB.prepare('SELECT * FROM users WHERE thread_id=?').bind(threadId).first()
-  if (!user) return
-  const reply = (text) => send(env, env.GROUP_ID, text, { message_thread_id: threadId, parse_mode: 'HTML' })
-  const cmd = (msg.text || '').split(/[\s@]/)[0]
-
-  switch (cmd) {
-    case '/block':
-      await env.DB.prepare('UPDATE users SET blocked=1 WHERE user_id=?').bind(user.user_id).run()
-      return reply(`🚫 已屏蔽 <code>${user.user_id}</code>`)
-    case '/unblock':
-      await env.DB.prepare('UPDATE users SET blocked=0 WHERE user_id=?').bind(user.user_id).run()
-      return reply(`✅ 已解除屏蔽 <code>${user.user_id}</code>`)
-    case '/info':
-      return reply(
-        `UID：<code>${user.user_id}</code>\n名称：${esc(user.name)}\n用户名：${user.username ? '@' + esc(user.username) : '无'}\n` +
-        `验证：${user.verified ? '是' : '否'}\n屏蔽：${user.blocked ? '是' : '否'}\n首次：${new Date(user.created).toISOString()}`)
-    case '/reset':
-      await env.DB.prepare('UPDATE users SET verified=0 WHERE user_id=?').bind(user.user_id).run()
-      return reply('🔄 已重置验证状态，用户下次发消息需重新验证')
-  }
-
-  if (user.blocked) return reply('⚠️ 该用户已被屏蔽，消息未发送（/unblock 解除）')
-  const r = await tg(env, 'copyMessage', { chat_id: user.user_id, from_chat_id: msg.chat.id, message_id: msg.message_id })
-  if (!r.ok) return reply(`❌ 发送失败：${esc(r.description)}`)
 }
 
 /* ---------------- 骗子库（可选） ---------------- */
@@ -247,7 +235,7 @@ async function isFraud(env, uid) {
       const t = await fetch(env.FRAUD_DB_URL).then((r) => r.text())
       fraudCache = new Set(t.split('\n').map((s) => s.trim()).filter(Boolean))
     }
-    return fraudCache.has(String(uid))
+    return fraudCache.has(uid)
   } catch {
     return false
   }
