@@ -1,0 +1,12 @@
+{
+  "name": "nfd-topic",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:init": "wrangler d1 execute nfd --remote --file=schema.sql",
+    "logs": "wrangler tail"
+  },
+  "devDependencies": { "wrangler": "^3" }
+}

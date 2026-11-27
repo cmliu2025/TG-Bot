@@ -1,0 +1,16 @@
+name = "nfd-topic"
+main = "src/worker.js"
+compatibility_date = "2024-11-01"
+
+[vars]
+ADMIN_UID = "123456789"          # 你的 UID
+GROUP_ID = "-1001234567890"      # 开启话题的超级群 ID
+# WELCOME_MSG = "你好！直接发送消息即可联系我。"
+# FRAUD_DB_URL = "https://raw.githubusercontent.com/LloydAsp/nfd/main/data/fraud.db"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nfd"
+database_id = "REPLACE_WITH_YOUR_D1_ID"
+
+# 机密：npx wrangler secret put BOT_TOKEN / BOT_SECRET

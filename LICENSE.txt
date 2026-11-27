@@ -1,0 +1,1 @@
+本项目修改自 LloydAsp/nfd (GPL-3.0)，沿用 GPL-3.0 协议。
