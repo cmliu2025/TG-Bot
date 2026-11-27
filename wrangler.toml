@@ -1,10 +1,9 @@
-name = "nfd-topic"
+name = "nfd-private"
 main = "src/worker.js"
 compatibility_date = "2024-11-01"
 
 [vars]
-ADMIN_UID = "123456789"          # 你的 UID
-GROUP_ID = "-1001234567890"      # 开启话题的超级群 ID
+ADMIN_UID = "123456789"          # 你的 UID（@userinfobot 获取）
 # WELCOME_MSG = "你好！直接发送消息即可联系我。"
 # FRAUD_DB_URL = "https://raw.githubusercontent.com/LloydAsp/nfd/main/data/fraud.db"
 

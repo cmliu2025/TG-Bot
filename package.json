@@ -1,5 +1,5 @@
 {
-  "name": "nfd-topic",
+  "name": "nfd-private",
   "version": "1.0.0",
   "private": true,
   "scripts": {
